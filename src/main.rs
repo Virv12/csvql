@@ -6,6 +6,7 @@ use rusqlite::{
 };
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -14,19 +15,44 @@ struct Args {
     /// The table name is derived from the file name by default,
     /// or you can specify it explicitly with `table_name=path/to/file.csv`.
     #[clap(required = true)]
-    tables: Vec<String>,
+    tables: Vec<TableSpec>,
 
     /// SQL query to run against the loaded tables
     query: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct TableSpec {
     table_name: String,
     csv_path: PathBuf,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl FromStr for TableSpec {
+    type Err = String;
+
+    fn from_str(item: &str) -> Result<Self, Self::Err> {
+        let (table_name, csv_path) = if let Some(x) = item.split_once('=') {
+            x
+        } else {
+            let table_name = Path::new(item)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| format!("Invalid CSV path: {item}"))?;
+            (table_name, item)
+        };
+
+        if table_name.trim().is_empty() {
+            return Err(format!("Empty table name in table spec '{item}'"));
+        }
+
+        Ok(Self {
+            table_name: sanitize_identifier(table_name),
+            csv_path: PathBuf::from(csv_path),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SqlType {
     Integer,
     Real,
@@ -36,11 +62,9 @@ enum SqlType {
 fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
 
-    let table_specs = parse_table_specs(&args.tables)?;
-
     let conn = Connection::open_in_memory()?;
 
-    for spec in &table_specs {
+    for spec in &args.tables {
         load_csv_into_sqlite(&conn, spec)?;
     }
 
@@ -49,57 +73,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn parse_table_specs(raw: &[String]) -> Result<Vec<TableSpec>, Box<dyn Error>> {
-    let mut out = Vec::with_capacity(raw.len());
-
-    for item in raw {
-        let (table_name, csv_path) = if let Some(x) = item.split_once('=') {
-            x
-        } else {
-            let csv_path: &str = item;
-            let table_name = Path::new(csv_path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| format!("Invalid CSV path: {}", csv_path))?;
-            (table_name, csv_path)
-        };
-
-        if table_name.trim().is_empty() {
-            return Err(format!("Empty table name in table spec '{item}'").into());
-        }
-
-        let path = PathBuf::from(csv_path);
-        if !path.exists() {
-            return Err(format!("CSV file does not exist: {}", path.display()).into());
-        }
-
-        out.push(TableSpec {
-            table_name: sanitize_identifier(table_name),
-            csv_path: path,
-        });
-    }
-
-    Ok(out)
-}
-
 fn load_csv_into_sqlite(conn: &Connection, spec: &TableSpec) -> Result<(), Box<dyn Error>> {
     let mut rdr = ReaderBuilder::new()
         .has_headers(true)
         .from_path(&spec.csv_path)?;
 
-    let headers: Vec<String> = rdr
-        .headers()?
-        .iter()
-        .enumerate()
-        .map(|(i, h)| {
-            let s = h.trim();
-            if s.is_empty() {
-                format!("col_{}", i + 1)
-            } else {
-                sanitize_identifier(s)
-            }
-        })
-        .collect();
+    let headers: Vec<String> = rdr.headers()?.iter().map(sanitize_identifier).collect();
 
     let rows: Vec<StringRecord> = rdr.records().collect::<Result<_, _>>()?;
 
@@ -120,29 +99,21 @@ fn infer_column_types(rows: &[StringRecord], width: usize) -> Vec<SqlType> {
                 continue;
             }
 
-            types[i] = match types[i] {
-                SqlType::Integer => {
-                    if field.parse::<i64>().is_ok() {
-                        SqlType::Integer
-                    } else if field.parse::<f64>().is_ok() {
-                        SqlType::Real
-                    } else {
-                        SqlType::Text
-                    }
-                }
-                SqlType::Real => {
-                    if field.parse::<f64>().is_ok() {
-                        SqlType::Real
-                    } else {
-                        SqlType::Text
-                    }
-                }
-                SqlType::Text => SqlType::Text,
-            };
+            types[i] = types[i].max(infer_field_type(field));
         }
     }
 
     types
+}
+
+fn infer_field_type(field: &str) -> SqlType {
+    if field.parse::<i64>().is_ok() {
+        SqlType::Integer
+    } else if field.parse::<f64>().is_ok() {
+        SqlType::Real
+    } else {
+        SqlType::Text
+    }
 }
 
 fn create_table(
@@ -288,13 +259,5 @@ fn sanitize_identifier(input: &str) -> String {
         }
     }
 
-    let out = out.trim_matches('_').to_string();
-
-    if out.is_empty() {
-        "unnamed".to_string()
-    } else if out.chars().next().unwrap().is_ascii_digit() {
-        format!("_{}", out)
-    } else {
-        out
-    }
+    out.trim_matches('_').to_string()
 }
